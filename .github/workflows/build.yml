@@ -5,6 +5,9 @@ on:
     branches: [master, "release/**"]
   pull_request:
   workflow_dispatch:
+  # Scheduled runs only happen on the default branch
+  schedule:
+    - cron: "0 3 * * *"
 
 permissions:
   contents: read
@@ -15,8 +18,9 @@ concurrency:
 
 env:
   QT_VERSION: 6.8.3
-  # atools branch is one major version ahead - atools VERSION_NUMBER_TODO
+  # atools is one major version ahead - atools and littlenavconnect VERSION_NUMBER_TODO
   ATOOLS_REF: release/4.2
+  LITTLENAVCONNECT_REF: release/3.2
   MARBLE_REF: lnm/1.2
   # Crash handler needs cpptrace, which is not built here
   ATOOLS_NO_CRASHHANDLER: "true"
@@ -25,7 +29,7 @@ jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -40,12 +44,15 @@ jobs:
             os: macos-15
             qt-arch: clang_64
             qmake-spec: macx-clang
+            qmake-args: 'QMAKE_APPLE_DEVICE_ARCHS="x86_64 arm64"'
             cmake-generator: Unix Makefiles
             make: make
+            # As in build/mac/build_release.sh, the macOS deploy targets need errors ignored
+            deploy-args: -i
           - name: Windows
             os: windows-2022
             qt-arch: win64_mingw
-            qt-tools: tools_mingw1310
+            qt-tools: tools_mingw1310 tools_opensslv3_x64
             qmake-spec: win32-g++
             cmake-generator: MinGW Makefiles
             # qmake's MinGW makefiles need cmd.exe, not Git's sh.exe from PATH
@@ -72,7 +79,13 @@ jobs:
             echo "MARBLE_INC_PATH=$ws/marble-install/include"
             echo "MARBLE_LIB_PATH=$ws/marble-install/lib"
             echo "MARBLE_SHA=$marble_sha"
+            echo "DEPLOY_BASE=$ws/deploy"
             echo "JOBS=$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+            # Windows packaging depends on the SimConnect SDK, see below
+            if [ "$RUNNER_OS" != Windows ]; then echo "PACKAGE=true"; fi
+            if [ "$RUNNER_OS" = macOS ]; then
+              echo "INSTALL_MARBLE_DYLIB=$ws/build-marble/src/lib/marble/libmarblewidget-lnm-qt6.dylib"
+            fi
           } >> "$GITHUB_ENV"
 
       - name: Install Linux packages
@@ -80,7 +93,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libgl1-mesa-dev libxkbcommon-dev libvulkan-dev libssl-dev zlib1g-dev
+            libgl1-mesa-dev libxkbcommon-dev libvulkan-dev libssl-dev zlib1g-dev patchelf
 
       - name: Install Qt
         uses: jurplel/install-qt-action@v4
@@ -91,18 +104,43 @@ jobs:
           tools: ${{ matrix.qt-tools }}
           cache: true
 
-      - name: Add MinGW to PATH
+      - name: Set up Windows tools
         if: runner.os == 'Windows'
-        run: cygpath -w "$IQTA_TOOLS/mingw1310_64/bin" >> "$GITHUB_PATH"
+        run: |
+          cygpath -w "$IQTA_TOOLS/mingw1310_64/bin" >> "$GITHUB_PATH"
+          echo "OPENSSL_PATH_WIN64=$(cygpath -m "$IQTA_TOOLS/OpenSSLv3/Win_x64/bin")" >> "$GITHUB_ENV"
+
+      # Optional secret SIMCONNECT_SDK_URL: a zip with folders msfs2020 and msfs2024, each a copy
+      # of the "SimConnect SDK" folder from the MSFS SDK. Without it Windows is built without
+      # SimConnect and not packaged.
+      - name: Get SimConnect SDK
+        if: runner.os == 'Windows'
+        env:
+          SDK_URL: ${{ secrets.SIMCONNECT_SDK_URL }}
+        run: |
+          if [ -z "$SDK_URL" ]; then
+            echo "::notice::SIMCONNECT_SDK_URL is not set - building without SimConnect and skipping the Windows package"
+            exit 0
+          fi
+          curl -fsSL --retry 3 -o simconnect-sdk.zip "$SDK_URL"
+          7z x simconnect-sdk.zip -osimconnect-sdk -y > /dev/null
+          test -f simconnect-sdk/msfs2024/include/SimConnect.h
+          test -f simconnect-sdk/msfs2024/lib/SimConnect.lib
+          test -f simconnect-sdk/msfs2024/lib/SimConnect.dll
+          test -f simconnect-sdk/msfs2020/lib/SimConnect.dll
+          sdk=$(cygpath -m "$GITHUB_WORKSPACE/simconnect-sdk")
+          {
+            echo "ATOOLS_SIMCONNECT_PATH_WIN64_MSFS_2020=$sdk/msfs2020"
+            echo "ATOOLS_SIMCONNECT_PATH_WIN64_MSFS_2024=$sdk/msfs2024"
+            echo "PACKAGE=true"
+          } >> "$GITHUB_ENV"
 
       - name: Restore Marble
         id: marble-cache
         uses: actions/cache/restore@v4
         with:
-          path: |
-            marble-install/include
-            marble-install/lib
-          key: marble-v1-${{ runner.os }}-qt${{ env.QT_VERSION }}-${{ env.MARBLE_SHA }}
+          path: marble-install
+          key: marble-v2-${{ runner.os }}-qt${{ env.QT_VERSION }}-${{ env.MARBLE_SHA }}
 
       - name: Build Marble
         if: steps.marble-cache.outputs.cache-hit != 'true'
@@ -121,22 +159,24 @@ jobs:
             "${extra[@]}"
           cmake --build build-marble --parallel "$JOBS"
           cmake --install build-marble
-          # Marble's install skips headers on Windows/macOS and puts the macOS dylib in an app bundle
+          # Marble's install skips headers on Windows/macOS and puts the macOS libraries in an app bundle
           if [ "$RUNNER_OS" != Linux ]; then
-            mkdir -p "$MARBLE_INC_PATH/marble" "$MARBLE_LIB_PATH"
+            mkdir -p "$MARBLE_INC_PATH/marble"
             find marble/src/lib/marble build-marble/src/lib/marble -name '*.h' -exec cp {} "$MARBLE_INC_PATH/marble" \;
           fi
           if [ "$RUNNER_OS" = macOS ]; then
+            mkdir -p "$MARBLE_LIB_PATH/plugins"
             find build-marble/src/lib/marble -name '*.dylib' -exec cp -a {} "$MARBLE_LIB_PATH" \;
+            find build-marble/src/plugins -name '*.so' -exec cp {} "$MARBLE_LIB_PATH/plugins" \;
           fi
+          # Little Navmap ships its own map data
+          rm -rf "$MARBLE_PREFIX/data" "$MARBLE_PREFIX/share" "$MARBLE_PREFIX/Marble.app"
 
       - name: Save Marble
         if: steps.marble-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: |
-            marble-install/include
-            marble-install/lib
+          path: marble-install
           key: ${{ steps.marble-cache.outputs.cache-primary-key }}
 
       - name: Build atools
@@ -144,12 +184,67 @@ jobs:
           git clone --depth 1 --branch "$ATOOLS_REF" https://github.com/albar965/atools.git
           mkdir build-atools
           cd build-atools
-          qmake ../atools/atools.pro -spec ${{ matrix.qmake-spec }} CONFIG+=release
+          qmake ../atools/atools.pro -spec ${{ matrix.qmake-spec }} CONFIG+=release ${{ matrix.qmake-args }}
           ${{ matrix.make }} -j"$JOBS"
 
       - name: Build Little Navmap
         run: |
           mkdir build-littlenavmap
           cd build-littlenavmap
-          qmake ../littlenavmap/littlenavmap.pro -spec ${{ matrix.qmake-spec }} CONFIG+=release
+          qmake ../littlenavmap/littlenavmap.pro -spec ${{ matrix.qmake-spec }} CONFIG+=release ${{ matrix.qmake-args }}
           ${{ matrix.make }} -j"$JOBS"
+
+      - name: Build Little Navconnect
+        if: env.PACKAGE == 'true'
+        run: |
+          git clone --depth 1 --branch "$LITTLENAVCONNECT_REF" https://github.com/albar965/littlenavconnect.git
+          mkdir build-littlenavconnect
+          cd build-littlenavconnect
+          qmake ../littlenavconnect/littlenavconnect.pro -spec ${{ matrix.qmake-spec }} CONFIG+=release ${{ matrix.qmake-args }}
+          ${{ matrix.make }} -j"$JOBS"
+
+      # Same layout as build/*/pack_deploy.* without Little Xpconnect
+      - name: Package
+        if: env.PACKAGE == 'true'
+        run: |
+          (cd build-littlenavconnect && ${{ matrix.make }} deploy ${{ matrix.deploy-args }})
+          (cd build-littlenavmap && ${{ matrix.make }} deploy ${{ matrix.deploy-args }})
+          mkdir package
+          case "$RUNNER_OS" in
+            Linux)
+              . /etc/os-release
+              name="LittleNavmap-linux-$ID-$VERSION_ID-$(head -n1 "deploy/Little Navmap/version.txt")"
+              cp -a "deploy/Little Navmap" "package/$name"
+              cp -a "deploy/Little Navconnect" "package/$name/"
+              tar -C package -cJf "package/$name.tar.xz" "$name"
+              rm -rf "package/$name"
+              ;;
+            macOS)
+              for app in "Little Navmap" "Little Navconnect"; do
+                test -d "deploy/$app.app/Contents/Frameworks/QtCore.framework"
+              done
+              test -f "deploy/Little Navmap.app/Contents/PlugIns/libCachePlugin.so"
+              name="LittleNavmap-macOS-$(head -n1 deploy/version-LittleNavmap.txt)"
+              (cd deploy && zip -r -y -q "../package/$name.zip" \
+                CHANGELOG-LittleNavconnect.txt CHANGELOG-LittleNavmap.txt LICENSE.txt \
+                "Little Navconnect.app" "Little Navmap Portable.command" "Little Navmap.app" \
+                README-LittleNavconnect.txt README-LittleNavmap.txt \
+                revision-LittleNavmap.txt version-LittleNavmap.txt)
+              ;;
+            Windows)
+              name="LittleNavmap-$(head -n1 "deploy/Little Navmap win64/version.txt" | tr -d ' \r')"
+              cp -a "deploy/Little Navmap win64" "package/$name"
+              cp -a "deploy/Little Navconnect win64" "package/$name/Little Navconnect"
+              ;;
+          esac
+          echo "PACKAGE_NAME=$name-${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
+
+      - name: Upload package
+        if: env.PACKAGE == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE_NAME }}
+          path: package/
+          if-no-files-found: error
+          # Linux and macOS archives are already compressed
+          compression-level: ${{ runner.os == 'Windows' && 6 || 0 }}
