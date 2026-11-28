@@ -47,8 +47,6 @@ jobs:
             qmake-args: 'QMAKE_APPLE_DEVICE_ARCHS="x86_64 arm64"'
             cmake-generator: Unix Makefiles
             make: make
-            # As in build/mac/build_release.sh, the macOS deploy targets need errors ignored
-            deploy-args: -i
           - name: Windows
             os: windows-2022
             qt-arch: win64_mingw
@@ -207,9 +205,9 @@ jobs:
       - name: Package
         if: env.PACKAGE == 'true'
         run: |
-          (cd build-littlenavconnect && ${{ matrix.make }} deploy ${{ matrix.deploy-args }})
-          (cd build-littlenavmap && ${{ matrix.make }} deploy ${{ matrix.deploy-args }})
-          mkdir package
+          mkdir -p "$DEPLOY_BASE" package
+          (cd build-littlenavconnect && ${{ matrix.make }} deploy)
+          (cd build-littlenavmap && ${{ matrix.make }} deploy)
           case "$RUNNER_OS" in
             Linux)
               . /etc/os-release
