@@ -1,0 +1,155 @@
+name: Build
+
+on:
+  push:
+    branches: [master, "release/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  QT_VERSION: 6.8.3
+  # atools branch is one major version ahead - atools VERSION_NUMBER_TODO
+  ATOOLS_REF: release/4.2
+  MARBLE_REF: lnm/1.2
+  # Crash handler needs cpptrace, which is not built here
+  ATOOLS_NO_CRASHHANDLER: "true"
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-24.04
+            qt-arch: linux_gcc_64
+            qmake-spec: linux-g++
+            cmake-generator: Unix Makefiles
+            make: make
+          - name: macOS
+            os: macos-15
+            qt-arch: clang_64
+            qmake-spec: macx-clang
+            cmake-generator: Unix Makefiles
+            make: make
+          - name: Windows
+            os: windows-2022
+            qt-arch: win64_mingw
+            qt-tools: tools_mingw1310
+            qmake-spec: win32-g++
+            cmake-generator: MinGW Makefiles
+            # qmake's MinGW makefiles need cmd.exe, not Git's sh.exe from PATH
+            make: mingw32-make SHELL=cmd.exe
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: littlenavmap
+
+      - name: Set paths
+        run: |
+          ws="$GITHUB_WORKSPACE"
+          if [ "$RUNNER_OS" = Windows ]; then ws=$(cygpath -m "$ws"); fi
+          marble_sha=$(git ls-remote https://github.com/albar965/marble.git "refs/heads/$MARBLE_REF" | cut -f1)
+          test -n "$marble_sha"
+          {
+            echo "ATOOLS_INC_PATH=$ws/atools/src"
+            echo "ATOOLS_LIB_PATH=$ws/build-atools"
+            echo "MARBLE_PREFIX=$ws/marble-install"
+            echo "MARBLE_INC_PATH=$ws/marble-install/include"
+            echo "MARBLE_LIB_PATH=$ws/marble-install/lib"
+            echo "MARBLE_SHA=$marble_sha"
+            echo "JOBS=$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
+          } >> "$GITHUB_ENV"
+
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgl1-mesa-dev libxkbcommon-dev libvulkan-dev libssl-dev zlib1g-dev
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: ${{ matrix.qt-arch }}
+          modules: qt5compat
+          tools: ${{ matrix.qt-tools }}
+          cache: true
+
+      - name: Add MinGW to PATH
+        if: runner.os == 'Windows'
+        run: cygpath -w "$IQTA_TOOLS/mingw1310_64/bin" >> "$GITHUB_PATH"
+
+      - name: Restore Marble
+        id: marble-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            marble-install/include
+            marble-install/lib
+          key: marble-v1-${{ runner.os }}-qt${{ env.QT_VERSION }}-${{ env.MARBLE_SHA }}
+
+      - name: Build Marble
+        if: steps.marble-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$MARBLE_REF" https://github.com/albar965/marble.git
+          qt_prefix="$QT_ROOT_DIR"
+          extra=()
+          if [ "$RUNNER_OS" = Windows ]; then
+            qt_prefix=$(cygpath -m "$QT_ROOT_DIR")
+            extra+=(-DWITH_ZLIB=NO)
+          fi
+          cmake -S marble -B build-marble -G "${{ matrix.cmake-generator }}" -Wno-dev \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="$qt_prefix" \
+            -DCMAKE_INSTALL_PREFIX="$MARBLE_PREFIX" \
+            "${extra[@]}"
+          cmake --build build-marble --parallel "$JOBS"
+          cmake --install build-marble
+          # Marble's install skips headers on Windows/macOS and puts the macOS dylib in an app bundle
+          if [ "$RUNNER_OS" != Linux ]; then
+            mkdir -p "$MARBLE_INC_PATH/marble" "$MARBLE_LIB_PATH"
+            find marble/src/lib/marble build-marble/src/lib/marble -name '*.h' -exec cp {} "$MARBLE_INC_PATH/marble" \;
+          fi
+          if [ "$RUNNER_OS" = macOS ]; then
+            find build-marble/src/lib/marble -name '*.dylib' -exec cp -a {} "$MARBLE_LIB_PATH" \;
+          fi
+
+      - name: Save Marble
+        if: steps.marble-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            marble-install/include
+            marble-install/lib
+          key: ${{ steps.marble-cache.outputs.cache-primary-key }}
+
+      - name: Build atools
+        run: |
+          git clone --depth 1 --branch "$ATOOLS_REF" https://github.com/albar965/atools.git
+          mkdir build-atools
+          cd build-atools
+          qmake ../atools/atools.pro -spec ${{ matrix.qmake-spec }} CONFIG+=release
+          ${{ matrix.make }} -j"$JOBS"
+
+      - name: Build Little Navmap
+        run: |
+          mkdir build-littlenavmap
+          cd build-littlenavmap
+          qmake ../littlenavmap/littlenavmap.pro -spec ${{ matrix.qmake-spec }} CONFIG+=release
+          ${{ matrix.make }} -j"$JOBS"
